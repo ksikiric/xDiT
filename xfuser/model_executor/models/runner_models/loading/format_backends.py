@@ -711,6 +711,8 @@ class AiterMxfp6BackendAdapter(FormatBackendAdapter):
     parameter_semantics = "packed_weight_parameter"
     auxiliary_state_semantics = "persistent_scale_buffer"
     serialization = "packed_state_supported_not_portable"
+    # Fuse Wan's self-attention Q/K/V projections for the pre-attention monokernel.
+    fuse_qkv = False
 
     def convert_module(
         self,
@@ -731,6 +733,7 @@ class AiterMxfp6BackendAdapter(FormatBackendAdapter):
             device=device,
             offload_to_cpu=offload_to_cpu,
             filter_fn=filter_fn,
+            fuse_qkv=self.fuse_qkv,
         )
 
 
@@ -784,6 +787,8 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
     parameter_semantics = "packed_weight_parameter"
     auxiliary_state_semantics = "replicated_scale_buffer"
     serialization = "runtime_conversion_only"
+    # Fuse Wan's self-attention Q/K/V projections for the pre-attention monokernel.
+    fuse_qkv = False
 
     def convert_module(
         self,
@@ -801,6 +806,7 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
             module,
             device=device,
             filter_fn=filter_fn,
+            fuse_qkv=self.fuse_qkv,
         )
 
 

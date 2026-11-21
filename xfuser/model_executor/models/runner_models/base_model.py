@@ -241,6 +241,7 @@ class ModelCapabilities:
     supports_lora_with_quantized_gemms: bool = False
     use_fp8_comms: bool = False
     supports_attention_a2a: bool = False
+    monokernel: bool = False
     use_hybrid_attn_schedule: bool = False
     use_hybrid_gemm_schedule: bool = False
     cross_attention_backend: bool = False

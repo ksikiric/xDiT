@@ -11,6 +11,7 @@ path and measure your workload before changing the transport.
 | `--ulysses_a2a sdma` | Uses SDMA copy engines for eligible input and output exchanges | ROCm, one node, and supported dense attention calls |
 | `--use_fp8_comms` | Quantizes eligible Q/K/V and attention-output exchanges | Model support and a pre-quantization attention backend; current kernels use ROCm/AITER |
 | `--attention_a2a` | Replaces the input exchange with AITER's intranode transport | Supported Wan models, ROCm/AITER, and MORI SHMEM |
+| `--monokernel` | Runs the Q/K/V projection, Q/K preparation, quantization and input exchange of each self-attention as one kernel | Wan2.2 T2V, INT8 or MXFP6 GEMMs, and the Attention A2A requirements |
 
 These controls affect communication tensors. [GEMM quantization](quantization.md)
 controls linear-layer compute precision. [Attention backend selection](attention.md)
@@ -122,6 +123,25 @@ Overrides are `preprocess`, `transport`, `epilogue`, and `none`.
 The `int8-e4m3` profile rejects `transport` rotation; use `auto`/`none` for its
 native recipe or `preprocess` for explicit rotation. The runner rejects unsupported
 Torch/AITER interfaces. Set `--attention_a2a none` to use the default transport.
+
+## Pre-attention monokernel
+
+On Wan2.2 T2V, `--monokernel` runs each self-attention's input as one AITER kernel:
+the fused Q/K/V projection, the Q/K RMSNorm, RoPE and Hadamard, the quantization
+into the Attention A2A profile, and the input exchange. The attention that follows
+reads the same packed buffers as with Attention A2A.
+
+```bash
+xdit --model Wan2.2-T2V --prompt "A motorcycle on a coastal highway" \
+    --ulysses_degree 8 --attention_backend aiter_fp8 \
+    --gemm_quantization fp6 --monokernel --use_torch_compile
+```
+
+`--monokernel` implies `--attention_a2a auto` unless a profile is given, and has the
+same requirements. It also needs INT8 or MXFP6 Q/K/V GEMMs: the runner fuses each
+self-attention's Q/K/V projections into one GEMM when it quantizes the weights to
+`int8` or `fp6`. With a `low=...,high=...` profile it runs only where the format is
+one of those two. Layers it cannot serve keep the Attention A2A path.
 
 See the [CLI reference](cli.md#attention-backends-and-communication) for syntax,
 [FP8 communication implementation](https://github.com/xdit-project/xDiT/blob/main/xfuser/core/distributed/fp8_comms.py),

@@ -148,6 +148,10 @@ class RuntimeState(metaclass=ABCMeta):
             self.runtime_config.attention_a2a,
             self.attention_backend,
         )
+        if self.runtime_config.monokernel:
+            from xfuser.model_executor.layers.monokernel import require_monokernel
+
+            require_monokernel()
         cross_attention_backend = self._select_cross_attention_backend(config)
         self.set_cross_attention_backend(cross_attention_backend)
         self.fp8_comms = Fp8CommsState.from_config(config)

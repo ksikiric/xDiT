@@ -54,7 +54,13 @@ def _(
 
 
 class xFuserMXFP6Linear(nn.Module):
-    """Drop-in BF16 linear using AITER's MXFP6 A6W6 GEMM."""
+    """Drop-in BF16 linear using AITER's MXFP6 A6W6 GEMM.
+
+    ``host_layout`` also packs the weight's rows in the order AITER's A6W6 monokernel host
+    takes them (``weight_packed_host``, ``weight_scale_host``), for a fused Q/K/V
+    projection the pre-attention monokernel runs. It needs the full-precision weight, so
+    it is packed when the weight is quantized.
+    """
 
     def __init__(
         self,
@@ -63,6 +69,7 @@ class xFuserMXFP6Linear(nn.Module):
         bias: bool = True,
         device=None,
         dtype=None,
+        host_layout: bool = False,
     ) -> None:
         super().__init__()
         dtype = torch.bfloat16 if dtype is None else dtype
@@ -71,10 +78,9 @@ class xFuserMXFP6Linear(nn.Module):
 
         self.in_features = in_features
         self.out_features = out_features
+        self.host_layout = host_layout
         factory_kwargs = {"device": device, "dtype": dtype}
-        self.weight = nn.Parameter(
-            torch.empty((out_features, in_features), **factory_kwargs)
-        )
+        self.weight = nn.Parameter(torch.empty((out_features, in_features), **factory_kwargs))
         if bias:
             self.bias = nn.Parameter(torch.empty(out_features, **factory_kwargs))
         else:
@@ -101,10 +107,9 @@ class xFuserMXFP6Linear(nn.Module):
         return incoming.device if current.device.type == "meta" else current.device
 
     def _remove_packed_state(self) -> None:
-        if hasattr(self, "weight_packed"):
-            delattr(self, "weight_packed")
-        if hasattr(self, "weight_scale"):
-            delattr(self, "weight_scale")
+        for name in ("weight_packed", "weight_scale", "weight_packed_host", "weight_scale_host"):
+            if hasattr(self, name):
+                delattr(self, name)
 
     def _install_packed_state(
         self,
@@ -112,9 +117,7 @@ class xFuserMXFP6Linear(nn.Module):
         weight_scale: torch.Tensor,
     ) -> None:
         current_packed = getattr(self, "weight_packed", None)
-        if current_packed is not None and self._is_fsdp_managed_parameter(
-            current_packed
-        ):
+        if current_packed is not None and self._is_fsdp_managed_parameter(current_packed):
             raise RuntimeError("Replace MXFP6 packed state before fully_shard")
         self._remove_packed_state()
         if self.weight is not None:
@@ -135,8 +138,7 @@ class xFuserMXFP6Linear(nn.Module):
     ) -> None:
         if weights.shape != (self.out_features, self.in_features):
             raise ValueError(
-                "MXFP6 weight shape must be "
-                f"({self.out_features}, {self.in_features}), got {tuple(weights.shape)}"
+                f"MXFP6 weight shape must be ({self.out_features}, {self.in_features}), got {tuple(weights.shape)}"
             )
         if weights.dtype != torch.bfloat16:
             raise TypeError("AITER MXFP6 weights must use torch.bfloat16")
@@ -163,8 +165,17 @@ class xFuserMXFP6Linear(nn.Module):
             raise RuntimeError("MXFP6 full-precision weight is unavailable")
         if self._is_fsdp_managed_parameter(self.weight):
             raise RuntimeError("Quantize MXFP6 weights before fully_shard")
+        host = None
+        if self.host_layout:
+            from aiter.ops.flydsl.pre_attention_monokernel import host_weight_order
+
+            order = host_weight_order(self.out_features).to(self.weight.device)
+            host = quant_mxfp6_gemm(self.weight.detach()[order].contiguous())
         weight_packed, weight_scale = quant_mxfp6_gemm(self.weight)
         self._install_packed_state(weight_packed, weight_scale)
+        if host is not None:
+            self.register_buffer("weight_packed_host", host[0], persistent=False)
+            self.register_buffer("weight_scale_host", host[1], persistent=False)
 
     def _load_from_state_dict(
         self,
@@ -182,21 +193,15 @@ class xFuserMXFP6Linear(nn.Module):
         has_packed = packed_key in state_dict or scale_key in state_dict
 
         if (packed_key in state_dict) != (scale_key in state_dict):
-            raise RuntimeError(
-                "MXFP6 packed state requires both weight_packed and weight_scale"
-            )
+            raise RuntimeError("MXFP6 packed state requires both weight_packed and weight_scale")
         if has_packed and weight_key in state_dict:
-            raise RuntimeError(
-                "MXFP6 state cannot contain both full and packed weights"
-            )
+            raise RuntimeError("MXFP6 state cannot contain both full and packed weights")
 
         destination = None
         if has_packed:
             incoming_packed = state_dict[packed_key]
             incoming_scale = state_dict[scale_key]
-            expected_packed, expected_scale = mxfp6_gemm_pack_size(
-                self.out_features, self.in_features
-            )
+            expected_packed, expected_scale = mxfp6_gemm_pack_size(self.out_features, self.in_features)
             if (
                 incoming_packed.dtype != torch.uint8
                 or incoming_scale.dtype != torch.uint8
@@ -204,9 +209,7 @@ class xFuserMXFP6Linear(nn.Module):
                 or incoming_scale.numel() != expected_scale
             ):
                 raise ValueError("MXFP6 packed state has an invalid dtype or size")
-            current = (
-                self.weight_packed if hasattr(self, "weight_packed") else self.weight
-            )
+            current = self.weight_packed if hasattr(self, "weight_packed") else self.weight
             if self._is_fsdp_managed_parameter(current):
                 raise RuntimeError("Load MXFP6 packed state before fully_shard")
             destination = self._destination_device(current, incoming_packed)
@@ -243,11 +246,7 @@ class xFuserMXFP6Linear(nn.Module):
                 )
 
         bias_key = prefix + "bias"
-        if (
-            bias_key in state_dict
-            and self.bias is not None
-            and self.bias.device.type == "meta"
-        ):
+        if bias_key in state_dict and self.bias is not None and self.bias.device.type == "meta":
             incoming_bias = state_dict[bias_key]
             self.bias = nn.Parameter(
                 torch.empty_like(
@@ -268,10 +267,7 @@ class xFuserMXFP6Linear(nn.Module):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if input.shape[-1] != self.in_features:
-            raise ValueError(
-                f"MXFP6 input has {input.shape[-1]} features, "
-                f"expected {self.in_features}"
-            )
+            raise ValueError(f"MXFP6 input has {input.shape[-1]} features, expected {self.in_features}")
         if input.dtype != torch.bfloat16:
             raise TypeError("AITER MXFP6 activations must use torch.bfloat16")
         if not hasattr(self, "weight_packed"):
@@ -290,7 +286,4 @@ class xFuserMXFP6Linear(nn.Module):
         return output.reshape(*original_shape[:-1], self.out_features)
 
     def extra_repr(self) -> str:
-        return (
-            f"in_features={self.in_features}, "
-            f"out_features={self.out_features}, bias={self.bias is not None}"
-        )
+        return f"in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}"

@@ -111,6 +111,12 @@ class QuantizationBackends:
             capabilities=capabilities,
             required=self.places_format_backend_under_fsdp2(),
         )
+        return self._with_monokernel_qkv(adapter)
+
+    def _with_monokernel_qkv(self, adapter):
+        """The INT8 and MXFP6 adapters fuse Wan's Q/K/V projections for the pre-attention monokernel."""
+        if hasattr(adapter, "fuse_qkv"):
+            adapter.fuse_qkv = getattr(self.model.config, "monokernel", False)
         return adapter
 
     @functools.cached_property
@@ -163,7 +169,7 @@ class QuantizationBackends:
             capabilities=self.format_capabilities,
             required=self.places_mxfp6_backend_under_fsdp2(),
         )
-        return adapter
+        return self._with_monokernel_qkv(adapter)
 
     @functools.cached_property
     def blockwise_fp8(self):
