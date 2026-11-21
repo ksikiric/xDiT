@@ -1,4 +1,5 @@
 import builtins
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -231,3 +232,36 @@ def test_tier2_wait_before_later_submits_waits_again_for_them():
             fused_a2a_integration._consume_input_collective_wait(tensor)
 
     assert [call.args[0] for call in stream.wait_event.call_args_list] == [events[0], events[-1]]
+
+
+@pytest.mark.parametrize("group_rank", [0, 1])
+def test_mori_takes_its_unique_id_from_the_ulysses_groups_first_rank(monkeypatch, group_rank):
+    """With CFG parallelism the second half's Ulysses group does not hold global rank 0."""
+    shmem = SimpleNamespace(
+        MORI_SHMEM_INIT_WITH_UNIQUEID=7,
+        shmem_get_unique_id=mock.Mock(return_value=b"id"),
+        shmem_init_attr=mock.Mock(),
+    )
+    monkeypatch.setitem(sys.modules, "mori", SimpleNamespace(shmem=shmem))
+    monkeypatch.setitem(sys.modules, "mori.shmem", shmem)
+    broadcasts = []
+
+    def broadcast_object_list(objects, src, group):
+        broadcasts.append(src)
+        objects[0] = b"id"
+
+    dist = fused_a2a_integration.dist
+    monkeypatch.setattr(dist, "new_group", lambda **kwargs: "mori group")
+    monkeypatch.setattr(torch._C._distributed_c10d, "_register_process_group", lambda name, group: None)
+    monkeypatch.setattr(dist, "get_rank", lambda group: group_rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: 4 + rank)
+    monkeypatch.setattr(dist, "broadcast_object_list", broadcast_object_list)
+    monkeypatch.setattr(fused_a2a_integration, "_MORI_GROUP_KEY", None)
+    monkeypatch.setattr(fused_a2a_integration, "_MORI_CPU_GROUP", None)
+
+    fused_a2a_integration._init_mori(object(), (4, 5, 6, 7))
+
+    assert broadcasts == [4]
+    assert shmem.shmem_get_unique_id.called == (group_rank == 0)
+    shmem.shmem_init_attr.assert_called_once_with(7, group_rank, 4, b"id")
