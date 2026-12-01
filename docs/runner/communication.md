@@ -11,7 +11,7 @@ path and measure your workload before changing the transport.
 | `--ulysses_a2a sdma` | Uses SDMA copy engines for eligible input and output exchanges | ROCm, one node, and supported dense attention calls |
 | `--use_fp8_comms` | Quantizes eligible Q/K/V and attention-output exchanges | Model support and a pre-quantization attention backend; current kernels use ROCm/AITER |
 | `--attention_a2a` | Replaces the input exchange with AITER's intranode transport | Supported Wan models, ROCm/AITER, and MORI SHMEM |
-| `--attention_a2a_output mori` | Also replaces the output exchange, sending the attention output already quantized for the output projection | `--attention_a2a`, Wan2.2 T2V or Wan2.1/2.2 I2V on `gfx950`, and a quantized output-projection GEMM profile |
+| `--attention_a2a_output mori` | Also replaces the output exchange, sending the attention output already quantized for the output projection | `--attention_a2a`, Wan2.2 T2V or Wan2.1/2.2 I2V, and a quantized output-projection GEMM profile (`fp8` only on `gfx942`) |
 
 These controls affect communication tensors. [GEMM quantization](quantization.md)
 controls linear-layer compute precision. [Attention backend selection](attention.md)
@@ -188,15 +188,17 @@ Each block transports the format its output projection consumes:
 
 | Output projection | Transported activation |
 | --- | --- |
-| TorchAO FP8 (`fp8`) | `e4m3_external_scale`: FP8 with one descale per destination rank, derived exactly as TorchAO's dynamic per-tensor activation quantization would |
+| TorchAO FP8 (`fp8`) | `e4m3_external_scale`: the device's native FP8 (E4M3FNUZ on `gfx942`) with one descale per destination rank, derived exactly as TorchAO's dynamic per-tensor activation quantization would |
 | MXFP4 (`fp4`) | `mxfp4`: E2M1 with E8M0 per-1x32 scales in the A4W4 layout |
 | MXFP6 (`fp6`) and A6W4 (`a6w4`) | `mxfp6`: packed values and scales in the A6W6/A6W4 layout |
 
-The output hop requires an enabled `--attention_a2a` profile, `gfx950`, and a
+The output hop requires an enabled `--attention_a2a` profile and a
 `--gemm_quantization` profile built from `fp8`, `fp4`, `fp6`, or `a6w4`,
-including the `low=fp4` pairs and `--use_hybrid_gemm_schedule`. A projection that
-consumes BF16 is an error rather than a silent fallback to the regular
-collective. Wan2.2 T2V and Wan2.1/2.2 I2V support the output hop.
+including the `low=fp4` pairs and `--use_hybrid_gemm_schedule`. The MX formats
+require `gfx950`. On `gfx942` the output hop serves `fp8`, and needs an AITER
+that transports `e4m3_external_scale` there. A projection that consumes BF16 is
+an error rather than a silent fallback to the regular collective. Wan2.2 T2V and
+Wan2.1/2.2 I2V support the output hop.
 
 See the [CLI reference](cli.md#attention-backends-and-communication) for syntax,
 [FP8 communication implementation](https://github.com/xdit-project/xDiT/blob/main/xfuser/core/distributed/fp8_comms.py),
